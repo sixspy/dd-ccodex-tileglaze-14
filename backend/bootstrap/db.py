@@ -50,7 +50,8 @@ SCHEMA = [
         gun_centered INTEGER DEFAULT 0,
         holder TEXT,
         formal INTEGER DEFAULT 0,
-        last_token TEXT
+        last_token TEXT,
+        gun_weight_g REAL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS delta_e_samples (
         id INTEGER PRIMARY KEY,
@@ -128,6 +129,17 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def ensure_seat_users(conn: sqlite3.Connection) -> None:
+    """把 fixtures/seed.json 中新增席位（如 tileglaze-14 司磅席 scale01）幂等补进既有库。"""
+    raw = json.loads(FIXTURES.read_text(encoding="utf-8"))
+    for u in raw.get("users", []):
+        conn.execute(
+            "INSERT OR IGNORE INTO users(username, password, role, display_name) VALUES (?,?,?,?)",
+            (u["username"], u["password"], u["role"], u.get("display_name", u["username"])),
+        )
+    conn.commit()
+
+
 def bootstrap() -> sqlite3.Connection:
     conn = connect()
     for sql in SCHEMA:
@@ -135,6 +147,13 @@ def bootstrap() -> sqlite3.Connection:
     conn.commit()
     if conn.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         seed(conn)
+    else:
+        # 既有库：补登后续切口新增的席位账号
+        ensure_seat_users(conn)
+    # tileglaze-14 同笔对齐结构迁移（align_journal / 口径列等，幂等）
+    from backend.mes import wet_align
+
+    wet_align.ensure_schema(conn)
     return conn
 
 

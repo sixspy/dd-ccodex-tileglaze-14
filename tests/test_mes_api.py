@@ -69,7 +69,12 @@ def test_stubs():
     assert r.status_code == 200
     items = r.json()["items"]
     assert len(items) == 15
-    assert all(i.get("stub") for i in items)
+    # tileglaze-14（wet_align_stub）已随同笔对齐主链路接通，其余 14 处仍是空桩
+    wet_align = next(i for i in items if i["module"] == "wet_align_stub")
+    assert wet_align["stub"] is False and wet_align["implemented"] is True
+    other_stubs = [i for i in items if i["module"] != "wet_align_stub"]
+    assert len(other_stubs) == 14
+    assert all(i.get("stub") for i in other_stubs)
 
 
 def test_login_fail():

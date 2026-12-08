@@ -84,16 +84,16 @@ def check_delta_returned(conn: sqlite3.Connection, run_id: int) -> dict[str, Any
 
 
 def check_align_pair(conn: sqlite3.Connection, run_id: int) -> dict[str, Any]:
-    cur = conn.execute(
-        "SELECT aligned FROM align_pairs WHERE run_id=? ORDER BY id DESC LIMIT 1",
-        (run_id,),
-    )
-    row = cur.fetchone()
-    if not row:
+    """tileglaze-14：对齐判定以 wet_align 按三账实况重算的灯为准，不信存储旗。"""
+    from backend.mes import wet_align
+
+    st = wet_align.evaluate_pair(conn, run_id=run_id)
+    if not st.get("found") or st.get("batch_no") is None:
         return {"ok": False, "code": "align_missing", "message": "淋釉克重与回收釉未同笔"}
-    if not row["aligned"]:
-        return {"ok": False, "code": "align_open", "message": "对齐未完成"}
-    return {"ok": True, "code": "align_ok", "message": "湿釉与回收已对齐"}
+    if not st.get("aligned"):
+        reasons = "；".join(st.get("reasons") or []) or "对齐未完成"
+        return {"ok": False, "code": "align_open", "message": f"对齐未完成：{reasons}"}
+    return {"ok": True, "code": "align_ok", "message": "湿釉与回收已同笔对齐（九十五档勾稽通过）"}
 
 
 def check_trial_dispatch(run: dict[str, Any]) -> dict[str, Any]:

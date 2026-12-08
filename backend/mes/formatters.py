@@ -48,7 +48,15 @@ def format_car_list(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def format_reclaim_row(row: dict[str, Any]) -> dict[str, Any]:
     out = dict(row)
-    out["aligned_label"] = "已对齐" if row.get("aligned") else "未对齐"
+    # tileglaze-14：API  enrichment 会带 aligned_effective（服务端按三账重算）；
+    # 缺省时退回存储旗，保证旧调用方行为不坏。
+    effective = row.get("aligned_effective")
+    is_aligned = bool(row.get("aligned")) if effective is None else bool(effective)
+    out["aligned_label"] = "已对齐" if is_aligned else "未对齐"
+    if row.get("align_lamp"):
+        out["align_lamp_label"] = {"green": "绿灯·已对齐", "red": "红灯·未对齐", "gray": "灰灯·无对齐笔"}.get(
+            row["align_lamp"], row["align_lamp"]
+        )
     return out
 
 

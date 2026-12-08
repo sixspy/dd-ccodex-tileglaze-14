@@ -22,6 +22,7 @@ from backend.mes import (
     shadow_hold,
     spray_booth,
     tile_dispatch,
+    wet_align,
     formatters,
 )
 from backend.mes.cut_hooks import visc_glaze_stub
@@ -83,9 +84,66 @@ async def _rule(_: Request, exc: RuleError):
     return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
 
+@app.exception_handler(wet_align.WetAlignError)
+async def _wet_align_rule(_: Request, exc: wet_align.WetAlignError):
+    return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
 class LoginBody(BaseModel):
     username: str
     password: str
+
+
+class JiaPairBody(BaseModel):
+    """甲写法同笔对齐：两侧克重必须同笔提交（缺腿由服务层 400）。"""
+
+    run_id: int | None = None
+    run_no: str | None = None
+    batch_no: str | None = None
+    pail_no: str | None = None
+    wet_g: float | None = None
+    reclaim_g: float | None = None
+    actor: str | None = None
+    route: str | None = None
+
+
+class YiHoldBody(BaseModel):
+    """乙写法：单边/对不齐改写 → 差额入影子扣留匣。"""
+
+    run_id: int | None = None
+    run_no: str | None = None
+    batch_no: str | None = None
+    pail_no: str | None = None
+    side: str
+    value: float
+    actor: str | None = None
+    route: str | None = None
+
+
+class YiReconcileBody(BaseModel):
+    """乙写法补平：可带匣号与完整 pair；不带 pair 时用扣留匣 proposed。"""
+
+    gap_id: int | None = None
+    run_id: int | None = None
+    run_no: str | None = None
+    batch_no: str | None = None
+    pail_no: str | None = None
+    wet_g: float | None = None
+    reclaim_g: float | None = None
+    actor: str | None = None
+
+
+class WetOnlyBody(BaseModel):
+    wet_g: float
+
+
+class ReclaimOnlyBody(BaseModel):
+    reclaim_g: float
+
+
+class CarReceiveBody(BaseModel):
+    run_id: int | None = None
+    actor: str | None = None
 
 
 @app.post("/api/login")
@@ -121,10 +179,21 @@ def api_mes_runs(
     x_token: str | None = Header(default=None),
 ):
     _user(authorization, x_token)
-    items = glaze_line.list_runs(conn(), status=status, q=q, car=car)
-    summary = glaze_line.status_summary(conn())
+    db = conn()
+    items = formatters.format_run_list(glaze_line.list_runs(db, status=status, q=q, car=car))
+    for item in items:
+        try:
+            st = wet_align.evaluate_pair(db, run_id=item["id"])
+            item["align_lamp"] = st["lamp"]
+            item["aligned_effective"] = st["aligned"]
+            item["align_reasons"] = st["reasons"]
+        except wet_align.WetAlignError:
+            item["align_lamp"] = "gray"
+            item["aligned_effective"] = False
+            item["align_reasons"] = ["无对齐笔"]
+    summary = glaze_line.status_summary(db)
     return {
-        "items": formatters.format_run_list(items),
+        "items": items,
         "summary": summary,
         "summary_text": formatters.brief_summary(summary),
         "filters": {"status": status, "q": q, "car": car},
@@ -150,7 +219,28 @@ def api_mes_cars(
     x_token: str | None = Header(default=None),
 ):
     _user(authorization, x_token)
-    return {"items": formatters.format_car_list(kiln_cars.list_cars(conn()))}
+    db = conn()
+    items = formatters.format_car_list(kiln_cars.list_cars(db))
+    for car in items:
+        run_row = db.execute(
+            "SELECT id, run_no FROM glaze_runs WHERE car_no=? ORDER BY id DESC LIMIT 1",
+            (car["car_no"],),
+        ).fetchone()
+        if run_row is None:
+            car["align_lamp"] = "gray"
+            car["aligned_effective"] = False
+            car["aligned_run_no"] = None
+            continue
+        car["aligned_run_no"] = run_row["run_no"]
+        try:
+            st = wet_align.evaluate_pair(db, run_id=run_row["id"])
+            car["align_lamp"] = st["lamp"]
+            car["aligned_effective"] = st["aligned"]
+            car["align_reasons"] = st["reasons"]
+        except wet_align.WetAlignError:
+            car["align_lamp"] = "gray"
+            car["aligned_effective"] = False
+    return {"items": items}
 
 
 @app.get("/api/mes/reclaim")
@@ -160,7 +250,22 @@ def api_mes_reclaim(
     x_token: str | None = Header(default=None),
 ):
     _user(authorization, x_token)
-    return {"items": formatters.format_reclaim_list(reclaim.list_reclaim(conn(), q=q))}
+    db = conn()
+    items = formatters.format_reclaim_list(reclaim.list_reclaim(db, q=q))
+    for item in items:
+        try:
+            st = wet_align.evaluate_pair(db, batch_no=item["batch_no"])
+        except wet_align.WetAlignError:
+            continue
+        item["aligned_effective"] = st["aligned"]
+        item["align_lamp"] = st["lamp"]
+        item["align_reasons"] = st["reasons"]
+        item["tier_g"] = st["tier_g"]
+        item["wet_minus_reclaim"] = st["wet_minus_reclaim"]
+        item["open_gap_id"] = st["open_gap"]["id"] if st.get("open_gap") else None
+        item["gap_g"] = st["open_gap"].get("gap_g") if st.get("open_gap") else 0.0
+        item["aligned_label"] = "已对齐" if st["aligned"] else "未对齐"
+    return {"items": items}
 
 
 @app.get("/api/mes/booths")
@@ -226,6 +331,165 @@ def api_mes_shadow(
 ):
     _user(authorization, x_token)
     return {"items": shadow_hold.list_bins(conn())}
+
+
+# ---------------------------------------------------------------------------
+# tileglaze-14：淋釉克重与回收釉须同笔对齐（甲同事务 / 乙影子扣留）
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/mes/wet-align/pairs")
+def api_wet_align_pairs(
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    _user(authorization, x_token)
+    return {"items": wet_align.list_pair_statuses(conn())}
+
+
+@app.get("/api/mes/wet-align/gaps")
+def api_wet_align_gaps(
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    _user(authorization, x_token)
+    return {"items": shadow_hold.list_wet_align_gaps(conn())}
+
+
+@app.post("/api/mes/wet-align/jia")
+def api_wet_align_jia(
+    body: JiaPairBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _user(authorization, x_token, write=True)
+    return wet_align.commit_jia_pair(
+        conn(),
+        run_id=body.run_id,
+        run_no=body.run_no,
+        batch_no=body.batch_no,
+        pail_no=body.pail_no,
+        wet_g=body.wet_g,
+        reclaim_g=body.reclaim_g,
+        actor=body.actor or user.get("username", ""),
+        route=body.route or "wet_align_jia",
+    )
+
+
+@app.post("/api/mes/wet-align/yi/hold")
+def api_wet_align_yi_hold(
+    body: YiHoldBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _user(authorization, x_token, write=True)
+    return wet_align.hold_yi_gap(
+        conn(),
+        side=body.side,
+        value=body.value,
+        run_id=body.run_id,
+        run_no=body.run_no,
+        batch_no=body.batch_no,
+        pail_no=body.pail_no,
+        actor=body.actor or user.get("username", ""),
+        route=body.route or "wet_align_yi_hold",
+    )
+
+
+@app.post("/api/mes/wet-align/yi/reconcile")
+def api_wet_align_yi_reconcile(
+    body: YiReconcileBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    user = _user(authorization, x_token, write=True)
+    return wet_align.reconcile_yi(
+        conn(),
+        gap_id=body.gap_id,
+        run_id=body.run_id,
+        run_no=body.run_no,
+        batch_no=body.batch_no,
+        pail_no=body.pail_no,
+        wet_g=body.wet_g,
+        reclaim_g=body.reclaim_g,
+        actor=body.actor or user.get("username", ""),
+        route="wet_align_yi_promote",
+    )
+
+
+@app.post("/api/mes/runs/{run_id}/wet-g")
+def api_run_wet_g_only(
+    run_id: int,
+    body: WetOnlyBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """旧的淋釉线单改湿重边界：tileglaze-14 下一律拒绝（司磅只改一边即 400）。"""
+    user = _user(authorization, x_token, write=True)
+    glaze_line.reject_wet_only_change(conn(), run_id, body.wet_g, actor=user.get("username", ""))
+    return {"ok": True}
+
+
+@app.post("/api/mes/glaze-line/runs/{run_id}/wet-align")
+def api_glaze_line_wet_align(
+    run_id: int,
+    body: JiaPairBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """淋釉线服务的同笔对齐写口（甲）；与回收釉服务写口经同一互斥车道。"""
+    user = _user(authorization, x_token, write=True)
+    return glaze_line.submit_pair_align(
+        conn(), run_id, body.wet_g, body.reclaim_g,
+        actor=body.actor or user.get("username", ""),
+        route=body.route or "glaze_line_service",
+    )
+
+
+@app.post("/api/mes/reclaim/batches/{batch_no}/align")
+def api_reclaim_batch_align(
+    batch_no: str,
+    body: JiaPairBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """回收釉服务的同笔对齐写口（甲）；争用时与淋釉线写口在车道内串行。"""
+    user = _user(authorization, x_token, write=True)
+    return reclaim.submit_pair_align(
+        conn(), batch_no, body.wet_g, body.reclaim_g,
+        actor=body.actor or user.get("username", ""),
+        route=body.route or "reclaim_service",
+    )
+
+
+@app.post("/api/mes/reclaim/batches/{batch_no}/reclaim-g")
+def api_reclaim_g_only(
+    batch_no: str,
+    body: ReclaimOnlyBody,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """回收釉单边改写（乙）：差额进影子扣留匣，正式栏保持旧值。"""
+    user = _user(authorization, x_token, write=True)
+    return reclaim.record_reclaim_side(
+        conn(), batch_no, body.reclaim_g, actor=user.get("username", "")
+    )
+
+
+@app.post("/api/mes/cars/{car_no}/receive")
+def api_car_receive(
+    car_no: str,
+    body: CarReceiveBody | None = None,
+    authorization: str | None = Header(default=None),
+    x_token: str | None = Header(default=None),
+):
+    """窑车接收闸：车上批次对齐灯不绿 → 400，窑车不接收未对齐的车。"""
+    user = _user(authorization, x_token, write=True)
+    return kiln_cars.receive_car(
+        conn(), car_no,
+        run_id=body.run_id if body is not None else None,
+        actor=(body.actor if body is not None and body.actor else user.get("username", "")),
+    )
 
 
 @app.get("/api/mes/stubs")

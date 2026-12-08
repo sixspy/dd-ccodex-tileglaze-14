@@ -5,6 +5,8 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.mes import wet_align
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -25,19 +27,52 @@ def list_reclaim(conn: sqlite3.Connection, q: str | None = None) -> list[dict[st
 def align_wet_reclaim(
     conn: sqlite3.Connection, run_id: int, wet_g: float, reclaim_g: float
 ) -> dict[str, Any]:
-    conn.execute(
-        "INSERT INTO align_pairs(run_id, wet_g, reclaim_g, aligned, written_at) VALUES (?,?,?,1,?)",
-        (run_id, wet_g, reclaim_g, _now()),
+    """旧入口（签名兼容）接通 tileglaze-14 甲同笔引擎。
+
+    历史缺陷：无条件 INSERT aligned=1，且只更新 glaze_runs、不更新
+    reclaim_batches，导致湿重单改后回收页仍显「已对齐」假绿。
+    现在：对不齐/缺腿/对不上九十五档 → WetAlignError 整笔失败；
+    合规则三账在同一事务齐变，返回最新 align_pairs 行。
+    """
+    wet_align.commit_jia_pair(
+        conn, run_id=run_id, wet_g=wet_g, reclaim_g=reclaim_g,
+        actor="reclaim_legacy", route="reclaim.align_wet_reclaim",
     )
-    conn.execute(
-        "UPDATE glaze_runs SET wet_g=?, reclaim_g=?, updated_at=? WHERE id=?",
-        (wet_g, reclaim_g, _now(), run_id),
-    )
-    conn.commit()
     cur = conn.execute(
         "SELECT * FROM align_pairs WHERE run_id=? ORDER BY id DESC LIMIT 1", (run_id,)
     )
-    return dict(cur.fetchone())
+    row = cur.fetchone()
+    return dict(row) if row is not None else {}
+
+
+def submit_pair_align(
+    conn: sqlite3.Connection,
+    batch_no: str,
+    wet_g: float | None,
+    reclaim_g: float | None,
+    *,
+    actor: str = "",
+    route: str = "reclaim_service",
+) -> dict[str, Any]:
+    """回收釉服务的甲写法入口：与淋釉线同笔事务对齐（竞用时由车道串行）。"""
+    return wet_align.commit_jia_pair(
+        conn, batch_no=batch_no, wet_g=wet_g, reclaim_g=reclaim_g, actor=actor, route=route
+    )
+
+
+def record_reclaim_side(
+    conn: sqlite3.Connection, batch_no: str, reclaim_g: float, *, actor: str = ""
+) -> dict[str, Any]:
+    """回收釉服务的乙写法入口：回收单边改写 → 差额进影子扣留匣，正式栏不动。"""
+    return wet_align.hold_yi_gap(
+        conn, batch_no=batch_no, side="reclaim", value=reclaim_g, actor=actor,
+        route="reclaim_service",
+    )
+
+
+def reconcile_gap(conn: sqlite3.Connection, **kwargs: Any) -> dict[str, Any]:
+    """乙写法补平：差额补平后原子升正。"""
+    return wet_align.reconcile_yi(conn, **kwargs)
 
 
 def open_batch(conn: sqlite3.Connection, batch_no: str, run_id: int, pail_no: str, line_code: str) -> dict[str, Any]:

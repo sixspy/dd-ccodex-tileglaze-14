@@ -5,6 +5,8 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from backend.mes import wet_align
+
 STATUSES = ("draft", "spraying", "kiln_wait", "kiln_in", "kiln_out", "qc_pass", "qc_hold", "closed")
 
 
@@ -101,6 +103,20 @@ def create_run(conn: sqlite3.Connection, **fields: Any) -> dict[str, Any]:
 
 
 def update_run(conn: sqlite3.Connection, run_id: int, **fields: Any) -> dict[str, Any]:
+    # tileglaze-14：已挂回收批的批次，禁止经通用更新口单改湿重/回收克重 ——
+    # 克重改写必须走 wet_align 的同笔事务（甲）或影子扣留（乙）。
+    if "wet_g" in fields or "reclaim_g" in fields:
+        linked = conn.execute(
+            "SELECT batch_no FROM reclaim_batches WHERE run_id=? ORDER BY id DESC LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if linked is not None:
+            raise wet_align.WetAlignError(
+                f"淋釉线服务不得单改克重：批次#{run_id} 与回收批 {linked['batch_no']} "
+                "（PAIL-L1-09）须在同一数据库事务里同笔对齐；"
+                "请连同湿重与回收克重一起提交 /api/mes/wet-align/jia，"
+                "回收釉服务不在同一笔里的单改整笔拒绝、正式两侧不增"
+            )
     fields["updated_at"] = _now()
     sets = ", ".join(f"{k}=?" for k in fields)
     conn.execute(
@@ -109,6 +125,42 @@ def update_run(conn: sqlite3.Connection, run_id: int, **fields: Any) -> dict[str
     )
     conn.commit()
     return get_run(conn, run_id)
+
+
+def submit_pair_align(
+    conn: sqlite3.Connection,
+    run_id: int,
+    wet_g: float | None,
+    reclaim_g: float | None,
+    *,
+    actor: str = "",
+    route: str = "glaze_line_service",
+) -> dict[str, Any]:
+    """淋釉线服务的 tileglaze-14 甲写法入口：湿重 + 回收同笔事务对齐。"""
+    return wet_align.commit_jia_pair(
+        conn, run_id=run_id, wet_g=wet_g, reclaim_g=reclaim_g, actor=actor, route=route
+    )
+
+
+def reject_wet_only_change(
+    conn: sqlite3.Connection, run_id: int, wet_g: float | None, actor: str = ""
+) -> None:
+    """旧的「淋釉线单改湿重」边界：对已对齐链路一律拒绝（司磅只改一边即此处 400）。"""
+    run = get_run(conn, run_id)
+    linked = conn.execute(
+        "SELECT batch_no, pail_no FROM reclaim_batches WHERE run_id=? ORDER BY id DESC LIMIT 1",
+        (run_id,),
+    ).fetchone()
+    target = (
+        f"回收批 {linked['batch_no']} / 桶 {linked['pail_no']}"
+        if linked is not None
+        else "回收对齐笔"
+    )
+    raise wet_align.WetAlignError(
+        f"司磅/淋釉席不得只改湿重一边（提交 wet_g={wet_g}）：批次 {run['run_no']} 与{target} "
+        "必须同笔对齐，湿重与回收克重在同一事务一起变；口算差额不能代替同笔记账。"
+        "请改走 POST /api/mes/wet-align/jia 并同时提交两侧克重。"
+    )
 
 
 def status_summary(conn: sqlite3.Connection) -> dict[str, int]:

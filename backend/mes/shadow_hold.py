@@ -55,3 +55,8 @@ def seed_demo_bin(conn: sqlite3.Connection, run_no: str) -> dict[str, Any]:
     )
     conn.commit()
     return list_bins(conn, "mis_glaze")[0]
+
+
+def list_wet_align_gaps(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """tileglaze-14 乙写法：列出「湿重/回收同笔对齐」的影子扣留差额匣。"""
+    return list_bins(conn, kind="wet_align_gap")

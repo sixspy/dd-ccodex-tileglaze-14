@@ -17,6 +17,12 @@
       "password": "view01",
       "role": "viewer",
       "display_name": "只读质检"
+    },
+    {
+      "username": "scale01",
+      "password": "scale01",
+      "role": "weigh",
+      "display_name": "司磅席"
     }
   ],
   "rows": [
@@ -79,7 +85,8 @@
       "data": {
         "booth_code": "SP-01",
         "gun_centered": 1,
-        "holder": "glaze01"
+        "holder": "glaze01",
+        "gun_weight_g": 18.0
       }
     },
     {
@@ -87,7 +94,8 @@
       "data": {
         "booth_code": "SP-02",
         "gun_centered": 1,
-        "holder": ""
+        "holder": "",
+        "gun_weight_g": 16.5
       }
     },
     {

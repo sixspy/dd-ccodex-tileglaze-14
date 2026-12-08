@@ -11,6 +11,10 @@ const MesRunsView = {
       detail: null,
       loading: false,
       err: "",
+      alignForm: { wet_g: null, reclaim_g: null },
+      alignMsg: "",
+      alignErr: "",
+      alignBusy: false,
     };
   },
   async mounted() { await this.load(); },
@@ -51,10 +55,46 @@ const MesRunsView = {
         return;
       }
       this.expandedId = row.id;
+      this.alignMsg = "";
+      this.alignErr = "";
       try {
         this.detail = await this.api("/api/mes/runs/" + row.id);
+        const run = this.detail.run || {};
+        this.alignForm = {
+          wet_g: run.wet_g ?? null,
+          reclaim_g: run.reclaim_g ?? 95,
+        };
       } catch (e) {
         this.detail = { error: String(e.message || e) };
+      }
+    },
+    lampText(lamp) {
+      return lamp === "green" ? "已对齐" : lamp === "red" ? "未对齐" : "无对齐笔";
+    },
+    async submitJia() {
+      this.alignErr = "";
+      this.alignMsg = "";
+      this.alignBusy = true;
+      try {
+        const r = await this.api("/api/mes/wet-align/jia", {
+          method: "POST",
+          body: JSON.stringify({
+            run_id: this.detail.run.id,
+            wet_g: Number(this.alignForm.wet_g),
+            reclaim_g: Number(this.alignForm.reclaim_g),
+            actor: "page_glaze_line",
+            route: "mes_runs_page_jia",
+          }),
+        });
+        this.alignMsg = `甲写法同笔落账成功 txn=${r.txn_id}：湿重 ${r.pair.wet_g}g / 回收 ${r.pair.reclaim_g}g 一起变，对齐灯${this.lampText(r.pair.lamp)}。`;
+        await this.load();
+        this.detail = await this.api("/api/mes/runs/" + this.detail.run.id);
+        const run = this.detail.run || {};
+        this.alignForm = { wet_g: run.wet_g ?? null, reclaim_g: run.reclaim_g ?? 95 };
+      } catch (e) {
+        this.alignErr = String(e.message || e);
+      } finally {
+        this.alignBusy = false;
       }
     },
     statusLabel(s) {
@@ -86,6 +126,7 @@ const MesRunsView = {
             <th @click="setSort('status')">状态</th>
             <th @click="setSort('viscosity_cp')">粘度cP</th>
             <th @click="setSort('wet_g')">湿釉g</th>
+            <th>对齐灯</th>
             <th>釉号</th>
             <th @click="setSort('created_at')">创建</th>
           </tr>
@@ -98,17 +139,36 @@ const MesRunsView = {
               <td><span class="status-pill" :class="row.status">{{ statusLabel(row.status) }}</span></td>
               <td>{{ row.viscosity_cp }}</td>
               <td>{{ row.wet_g }}</td>
+              <td>
+                <span class="lamp-dot" :class="'lamp-' + (row.align_lamp || 'gray')"></span>
+                {{ lampText(row.align_lamp) }}
+              </td>
               <td>{{ row.glaze_code }}</td>
               <td>{{ row.created_at && row.created_at.slice(0,19) }}</td>
             </tr>
             <tr v-if="expandedId === row.id" class="expanded-row">
-              <td colspan="7">
+              <td colspan="8">
                 <div class="detail-panel" v-if="detail && detail.run">
                   <h3>批次明细 · {{ detail.run.run_no }}</h3>
                   <div class="detail-grid">
                     <div v-for="(v,k) in detail.run" :key="k"><strong>{{ k }}</strong>: {{ v }}</div>
                   </div>
-                  <h3 style="margin-top:1rem">事件</h3>
+
+                  <div class="f14-panel" style="margin-top:1rem">
+                    <h3>tileglaze-14 · 甲写法同笔对齐（湿重与回收克重同一事务，缺一即整笔失败）</h3>
+                    <div class="mes-filter-bar">
+                      <label>湿釉克重 g<input type="number" step="0.1" v-model.number="alignForm.wet_g" /></label>
+                      <label>回收克重 g（PAIL-L1-09 九十五档 95）<input type="number" step="0.1" v-model.number="alignForm.reclaim_g" /></label>
+                      <button @click="submitJia" :disabled="alignBusy">同笔提交（两侧一起变）</button>
+                    </div>
+                    <p class="ok-msg" v-if="alignMsg">{{ alignMsg }}</p>
+                    <p class="err" v-if="alignErr">{{ alignErr }}</p>
+                    <p class="f14-dim">口径：只改湿重一边会被拒绝且正式两侧不增；喷釉位喷枪枪重不参与本笔对齐。</p>
+                  </div>
+
+                  <h3 style="margin-top:1rem">同笔对齐记录 align_pairs</h3>
+                  <pre style="font-size:0.8rem;max-height:8rem;overflow:auto">{{ JSON.stringify(detail.align_pairs, null, 2) }}</pre>
+                  <h3>事件</h3>
                   <pre style="font-size:0.8rem;max-height:8rem;overflow:auto">{{ JSON.stringify(detail.events, null, 2) }}</pre>
                   <h3>色差样</h3>
                   <pre style="font-size:0.8rem">{{ JSON.stringify(detail.delta_samples, null, 2) }}</pre>

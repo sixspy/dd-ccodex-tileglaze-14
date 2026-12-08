@@ -41,6 +41,47 @@ def attach_run(conn: sqlite3.Connection, car_no: str, run_id: int) -> dict[str, 
     return get_car(conn, car_no)
 
 
+def receive_car(
+    conn: sqlite3.Connection,
+    car_no: str,
+    run_id: int | None = None,
+    actor: str = "",
+) -> dict[str, Any]:
+    """窑车接收闸（tileglaze-14）：车上批次的湿釉/回收对齐灯不绿，一律不接收。"""
+    from backend.mes import wet_align
+
+    car = get_car(conn, car_no)
+    if run_id is None:
+        row = conn.execute(
+            "SELECT id FROM glaze_runs WHERE car_no=? ORDER BY id DESC LIMIT 1", (car_no,)
+        ).fetchone()
+        if row is None:
+            raise wet_align.WetAlignError(f"窑车 {car_no} 未挂任何淋釉批次，不能接收")
+        run_id = int(row["id"])
+
+    alignment = wet_align.evaluate_pair(conn, run_id=run_id)
+    if not alignment.get("aligned"):
+        detail = "；".join(alignment.get("reasons") or []) or "对齐灯未绿"
+        raise wet_align.WetAlignError(
+            f"窑车 {car_no} 不接收未对齐的车：批次 {alignment.get('run_no')} "
+            f"对齐灯={alignment.get('lamp')}（{detail}）。请先按甲同笔事务或乙补平升正对齐。"
+        )
+
+    now = _now()
+    conn.execute(
+        "UPDATE kiln_cars SET last_run_id=?, load_status='loaded', updated_at=? WHERE car_no=?",
+        (run_id, now, car_no),
+    )
+    conn.execute(
+        "INSERT INTO run_events(run_id, event_type, detail, created_at) VALUES (?,?,?,?)",
+        (run_id, "car_receive",
+         f"窑车 {car_no} 凭 tileglaze-14 同笔对齐绿灯接收装车 actor={actor or 'unknown'}",
+         now),
+    )
+    conn.commit()
+    return {"ok": True, "car": get_car(conn, car_no), "alignment": alignment}
+
+
 def pressure_flag(conn: sqlite3.Connection, car_no: str, ok: bool) -> dict[str, Any]:
     conn.execute(
         "UPDATE kiln_cars SET pressure_ok=?, updated_at=? WHERE car_no=?",
